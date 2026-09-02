@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f5f5f2" />
+    <meta name="description" content="一个记录技术、照片与生活观察的个人博客。" />
+    <title>一页之间 · 个人博客</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">跳到主要内容</a>
+
+    <header class="site-header">
+      <div class="header-top">
+        <a class="brand" href="#home" aria-label="返回首页">
+          <span class="brand-mark" aria-hidden="true">一</span>
+          <span class="brand-copy">
+            <strong>一页之间</strong>
+            <small>PERSONAL JOURNAL</small>
+          </span>
+        </a>
+
+        <nav class="primary-nav" aria-label="主导航">
+          <a href="#home" data-nav="home">Home</a>
+          <a href="#blog" data-nav="blog">Blog</a>
+          <a href="#photos" data-nav="photos">Photos</a>
+        </nav>
+      </div>
+
+      <div class="utility-row" aria-label="辅助功能与社交链接">
+        <a class="social-link" href="https://www.xiaohongshu.com/user/profile/66b8cc34000000001b01963a" target="_blank" rel="noreferrer" aria-label="打开小红书主页" title="小红书">
+          <img class="xiaohongshu-icon" src="assets/icons/xiaohongshu-app.png" alt="小红书" />
+          <span class="utility-label">小红书</span>
+        </a>
+        <span class="reserved-icon" aria-hidden="true">+</span>
+        <span class="reserved-icon" aria-hidden="true">+</span>
+        <span class="utility-divider" aria-hidden="true"></span>
+        <button class="utility-button" id="translate-toggle" type="button" aria-label="切换中文和英文">
+          <img src="assets/icons/translate_icon_207001.png" alt="" />
+          <span id="translate-label">English</span>
+        </button>
+        <button class="utility-button" id="theme-toggle" type="button" aria-label="切换主题">
+          <span class="theme-icon" aria-hidden="true">◐</span>
+          <span id="theme-label">浅色</span>
+        </button>
+      </div>
+    </header>
+
+    <main id="main-content" class="site-main" tabindex="-1"></main>
+
+    <footer class="site-footer">
+      <p>记录正在发生的事，也记录还没有答案的问题。</p>
+      <div class="footer-meta">
+        <span>Built with HTML, CSS &amp; JavaScript</span>
+        <span aria-hidden="true">•</span>
+        <span>Attila-inspired layout</span>
+        <span aria-hidden="true">•</span>
+        <span>© <span id="current-year"></span> 一页之间</span>
+      </div>
+    </footer>
+
+    <noscript>这个博客需要开启 JavaScript 才能切换页面。</noscript>
+    <script src="app.js"></script>
+  </body>
+</html>
