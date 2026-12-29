@@ -380,11 +380,6 @@ function formatFileSize(bytes) {
   return `${Math.round(bytes / 1024)} KB`;
 }
 
-function getFileName(path) {
-  const parts = String(path).split("/");
-  return parts[parts.length - 1] || "photo.jpg";
-}
-
 function escapeAttr(value) {
   return String(value)
     .replace(/&/g, "&amp;")
@@ -533,12 +528,53 @@ let theme = themeModes.includes(localStorage.getItem("journal-theme")) ? localSt
 const $ = (selector) => document.querySelector(selector);
 
 let activeLightboxItems = [];
+const loadedOriginals = new Set();
+const SLIDE_GAP = 24;
+const LIGHTBOX_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
+const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+
 let lightboxState = {
   open: false,
+  closing: false,
   index: 0,
   token: 0,
   lastFocused: null,
+  abortController: null,
+  statusFadeTimer: null,
+  pendingSlideFinish: null,
+  pendingOpenFinish: null,
+  zoom: { scale: 1, panX: 0, panY: 0 },
 };
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function prefersReducedMotion() {
+  return reducedMotionQuery.matches;
+}
+
+function isViewportZoomed() {
+  return Boolean(window.visualViewport && window.visualViewport.scale > 1.02);
+}
+
+function isLightboxZoomed() {
+  return lightboxState.zoom.scale > 1.02;
+}
+
+function isRectInViewport(rect) {
+  if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  return (
+    rect.bottom > 0 &&
+    rect.top < window.innerHeight &&
+    rect.right > 0 &&
+    rect.left < window.innerWidth
+  );
+}
+
+function getThumbnailImgForIndex(index) {
+  return document.querySelector(`#main-content a.photo-zoom-link[data-lightbox-index="${index}"] img`);
+}
 
 function renderZoomableImage(origSrc, altText, index, options = {}) {
   const info = getImageInfo(origSrc);
@@ -704,6 +740,705 @@ function renderNotFound() {
   `;
 }
 
+function getSlotSlide(slot) {
+  const track = $("#lightbox-track");
+  return track ? track.querySelector(`.lightbox-slide[data-slot="${slot}"]`) : null;
+}
+
+function getCurrentSlide() {
+  return getSlotSlide("current");
+}
+
+function getCurrentInner() {
+  const slide = getCurrentSlide();
+  return slide ? slide.querySelector(".lightbox-slide-inner") : null;
+}
+
+function getCurrentImage() {
+  const slide = getCurrentSlide();
+  return slide ? slide.querySelector(".lightbox-image") : null;
+}
+
+function cancelOriginalFetch() {
+  if (lightboxState.abortController) {
+    lightboxState.abortController.abort();
+    lightboxState.abortController = null;
+  }
+  if (lightboxState.statusFadeTimer) {
+    clearTimeout(lightboxState.statusFadeTimer);
+    lightboxState.statusFadeTimer = null;
+  }
+}
+
+function setLightboxChromeOpacity(opacity, transition = "") {
+  const root = $("#photo-lightbox");
+  if (!root) return;
+  const topbar = $("#lightbox-topbar");
+  const bottombar = $("#lightbox-bottombar");
+  const prevBtn = $("#lightbox-prev");
+  const nextBtn = $("#lightbox-next");
+  [topbar, bottombar, prevBtn, nextBtn].forEach((el) => {
+    if (el) el.style.transition = transition;
+  });
+  if (opacity === "") {
+    root.style.removeProperty("--chrome-opacity");
+  } else {
+    root.style.setProperty("--chrome-opacity", String(opacity));
+  }
+}
+
+function applyZoomTransform(scale, panX, panY, transition = "") {
+  const inner = getCurrentInner();
+  lightboxState.zoom.scale = scale;
+  lightboxState.zoom.panX = panX;
+  lightboxState.zoom.panY = panY;
+  if (!inner) return;
+  inner.style.transition = transition;
+  if (scale === 1 && panX === 0 && panY === 0) {
+    inner.style.transform = "";
+  } else {
+    inner.style.transform = `translate3d(${panX}px, ${panY}px, 0) scale(${scale})`;
+  }
+}
+
+function getZoomPanBounds(scale) {
+  const stage = $("#lightbox-stage");
+  const img = getCurrentImage();
+  if (!stage || !img || scale <= 1) return { maxX: 0, maxY: 0 };
+  const stageRect = stage.getBoundingClientRect();
+  const baseW = img.offsetWidth || img.getBoundingClientRect().width / Math.max(1, lightboxState.zoom.scale);
+  const baseH = img.offsetHeight || img.getBoundingClientRect().height / Math.max(1, lightboxState.zoom.scale);
+  return {
+    maxX: Math.max(0, (baseW * scale - stageRect.width) / 2),
+    maxY: Math.max(0, (baseH * scale - stageRect.height) / 2),
+  };
+}
+
+function resetSlideInner(slideEl) {
+  if (!slideEl) return;
+  const inner = slideEl.querySelector(".lightbox-slide-inner");
+  if (inner) {
+    inner.style.transition = "";
+    inner.style.transform = "";
+    inner.style.opacity = "";
+  }
+}
+
+function populateSlot(slot, itemIndex) {
+  const slideEl = getSlotSlide(slot);
+  if (!slideEl) return;
+  const imgEl = slideEl.querySelector(".lightbox-image");
+  resetSlideInner(slideEl);
+
+  if (itemIndex < 0 || itemIndex >= activeLightboxItems.length) {
+    slideEl.classList.add("is-empty");
+    imgEl.removeAttribute("src");
+    imgEl.removeAttribute("width");
+    imgEl.removeAttribute("height");
+    imgEl.alt = "";
+    imgEl.dataset.currentSrc = "";
+    return;
+  }
+
+  const item = activeLightboxItems[itemIndex];
+  const info = getImageInfo(item.orig);
+  const targetSrc = loadedOriginals.has(info.orig) ? info.orig : info.display;
+
+  slideEl.classList.remove("is-empty");
+  imgEl.alt = item.title;
+  if (info.w && info.h) {
+    imgEl.width = info.w;
+    imgEl.height = info.h;
+  } else {
+    imgEl.removeAttribute("width");
+    imgEl.removeAttribute("height");
+  }
+  if (imgEl.dataset.currentSrc !== targetSrc) {
+    imgEl.src = targetSrc;
+    imgEl.dataset.currentSrc = targetSrc;
+  }
+}
+
+function updateLightboxArrowsLayout() {
+  if (!lightboxState.open) return;
+  const root = $("#photo-lightbox");
+  const stage = $("#lightbox-stage");
+  const prevBtn = $("#lightbox-prev");
+  const nextBtn = $("#lightbox-next");
+  if (!root || !stage || !prevBtn || !nextBtn) return;
+
+  const total = activeLightboxItems.length;
+  const item = activeLightboxItems[lightboxState.index];
+  const info = item ? getImageInfo(item.orig) : null;
+  const img = getCurrentImage();
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const stageRect = stage.getBoundingClientRect();
+  const availH = Math.max(120, stageRect.height - 16);
+  const ratio =
+    (info && info.w && info.h ? info.w / info.h : 0) ||
+    (img && img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : 1.5);
+  const fittedW = Math.min(vw, availH * ratio);
+  const rawSideSpace = (vw - fittedW) / 2;
+  const isLandscape = vw > vh * 1.05;
+  const isDesktop = vw >= 1024;
+
+  const showArrows =
+    total > 1 &&
+    (isDesktop || (isLandscape && (rawSideSpace >= 52 || vw >= 760)) || rawSideSpace >= 72);
+
+  root.classList.toggle("has-arrows", showArrows);
+  prevBtn.hidden = !showArrows;
+  nextBtn.hidden = !showArrows;
+  prevBtn.disabled = lightboxState.index <= 0;
+  nextBtn.disabled = lightboxState.index >= total - 1;
+}
+
+function showReadyStatusBadge() {
+  const statusEl = $("#lightbox-status");
+  if (!statusEl) return;
+  statusEl.dataset.state = "ready";
+  statusEl.textContent = language === "zh" ? "原图" : "Original";
+  statusEl.classList.remove("is-faded");
+  if (lightboxState.statusFadeTimer) clearTimeout(lightboxState.statusFadeTimer);
+  lightboxState.statusFadeTimer = setTimeout(() => {
+    if (lightboxState.open && !lightboxState.closing) {
+      statusEl.classList.add("is-faded");
+    }
+  }, 2200);
+}
+
+function loadCurrentOriginal(info, imgEl, token) {
+  cancelOriginalFetch();
+  const statusEl = $("#lightbox-status");
+  if (!statusEl || !imgEl) return;
+  statusEl.classList.remove("is-faded");
+
+  if (info.orig === info.display || loadedOriginals.has(info.orig)) {
+    loadedOriginals.add(info.orig);
+    if (imgEl.dataset.currentSrc !== info.orig) {
+      imgEl.src = info.orig;
+      imgEl.dataset.currentSrc = info.orig;
+    }
+    showReadyStatusBadge();
+    return;
+  }
+
+  const fallbackLoadingText = () => {
+    const sizeText = info.origBytes ? formatFileSize(info.origBytes) : "";
+    if (language === "zh") {
+      return sizeText ? `加载原图 (${sizeText})…` : "加载原图…";
+    }
+    return sizeText ? `Loading original (${sizeText})…` : "Loading original…";
+  };
+
+  const formatProgressText = (totalBytes, pct) => {
+    const sizeText = formatFileSize(totalBytes);
+    return language === "zh" ? `原图 ${sizeText} · ${pct}%` : `Original ${sizeText} · ${pct}%`;
+  };
+
+  const commitWithDecode = () => {
+    const preloader = new Image();
+    preloader.decoding = "async";
+    const finishCommit = () => {
+      if (!lightboxState.open || lightboxState.closing || lightboxState.token !== token) return;
+      loadedOriginals.add(info.orig);
+      imgEl.src = info.orig;
+      imgEl.dataset.currentSrc = info.orig;
+      showReadyStatusBadge();
+    };
+    preloader.onload = () => {
+      if (typeof preloader.decode === "function") {
+        preloader.decode().then(finishCommit, finishCommit);
+      } else {
+        finishCommit();
+      }
+    };
+    preloader.onerror = () => {
+      if (!lightboxState.open || lightboxState.closing || lightboxState.token !== token) return;
+      statusEl.dataset.state = "error";
+      statusEl.textContent = language === "zh" ? "原图加载失败" : "Original failed";
+    };
+    preloader.src = info.orig;
+  };
+
+  statusEl.dataset.state = "loading";
+
+  const canStreamFetch =
+    window.location.protocol !== "file:" &&
+    typeof window.fetch === "function" &&
+    typeof window.AbortController === "function";
+
+  if (!canStreamFetch) {
+    statusEl.textContent = fallbackLoadingText();
+    commitWithDecode();
+    return;
+  }
+
+  const controller = new AbortController();
+  lightboxState.abortController = controller;
+  statusEl.textContent = info.origBytes ? formatProgressText(info.origBytes, 0) : fallbackLoadingText();
+
+  fetch(info.orig, { signal: controller.signal, cache: "force-cache" })
+    .then((response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.body || typeof response.body.getReader !== "function") {
+        statusEl.textContent = fallbackLoadingText();
+        return response.blob().then(() => {
+          if (lightboxState.open && !lightboxState.closing && lightboxState.token === token) {
+            commitWithDecode();
+          }
+        });
+      }
+
+      const total = Number(response.headers.get("content-length")) || info.origBytes || 0;
+      const reader = response.body.getReader();
+      let received = 0;
+
+      const pump = () =>
+        reader.read().then(({ done, value }) => {
+          if (!lightboxState.open || lightboxState.closing || lightboxState.token !== token) {
+            reader.cancel().catch(() => {});
+            return;
+          }
+          if (done) {
+            if (total > 0) {
+              statusEl.textContent = formatProgressText(total, 100);
+            }
+            commitWithDecode();
+            return;
+          }
+          received += value.byteLength;
+          if (total > 0) {
+            const pct = Math.min(99, Math.round((received / total) * 100));
+            statusEl.textContent = formatProgressText(total, pct);
+          } else {
+            statusEl.textContent = fallbackLoadingText();
+          }
+          return pump();
+        });
+
+      return pump();
+    })
+    .catch((err) => {
+      if (err && err.name === "AbortError") return;
+      if (!lightboxState.open || lightboxState.closing || lightboxState.token !== token) return;
+      statusEl.textContent = fallbackLoadingText();
+      commitWithDecode();
+    });
+}
+
+function syncLightboxMetaAndOriginal() {
+  const item = activeLightboxItems[lightboxState.index];
+  if (!item) return;
+
+  const info = getImageInfo(item.orig);
+  const total = activeLightboxItems.length;
+  const currentNum = String(lightboxState.index + 1).padStart(2, "0");
+  const totalNum = String(total).padStart(2, "0");
+  const token = ++lightboxState.token;
+
+  $("#lightbox-counter").textContent = `${currentNum} / ${totalNum}`;
+  $("#lightbox-title").textContent = item.title;
+
+  const specParts = [];
+  if (info.origW && info.origH) specParts.push(`${info.origW} × ${info.origH}`);
+  if (info.origBytes) specParts.push(formatFileSize(info.origBytes));
+  $("#lightbox-specs").textContent = specParts.join(" · ");
+
+  $("#lightbox-close").setAttribute("aria-label", language === "zh" ? "关闭预览" : "Close preview");
+  $("#lightbox-prev").setAttribute("aria-label", language === "zh" ? "上一张" : "Previous photo");
+  $("#lightbox-next").setAttribute("aria-label", language === "zh" ? "下一张" : "Next photo");
+
+  updateLightboxArrowsLayout();
+  const imgEl = getCurrentImage();
+  loadCurrentOriginal(info, imgEl, token);
+}
+
+function rotateSlides(delta) {
+  const prevSlide = getSlotSlide("prev");
+  const currSlide = getSlotSlide("current");
+  const nextSlide = getSlotSlide("next");
+  if (!prevSlide || !currSlide || !nextSlide) return;
+
+  if (delta > 0) {
+    nextSlide.dataset.slot = "current";
+    currSlide.dataset.slot = "prev";
+    prevSlide.dataset.slot = "next";
+  } else {
+    prevSlide.dataset.slot = "current";
+    currSlide.dataset.slot = "next";
+    nextSlide.dataset.slot = "prev";
+  }
+}
+
+function finishPendingSlideTransition() {
+  if (typeof lightboxState.pendingSlideFinish === "function") {
+    const fn = lightboxState.pendingSlideFinish;
+    lightboxState.pendingSlideFinish = null;
+    fn();
+  }
+}
+
+function finishPendingOpenTransition() {
+  if (typeof lightboxState.pendingOpenFinish === "function") {
+    const fn = lightboxState.pendingOpenFinish;
+    lightboxState.pendingOpenFinish = null;
+    fn();
+  }
+}
+
+function animateSlideBy(delta) {
+  if (!lightboxState.open || lightboxState.closing || delta === 0) return;
+  finishPendingOpenTransition();
+  finishPendingSlideTransition();
+
+  const nextIndex = lightboxState.index + delta;
+  const track = $("#lightbox-track");
+  const stage = $("#lightbox-stage");
+  if (!track || !stage) return;
+
+  if (nextIndex < 0 || nextIndex >= activeLightboxItems.length) {
+    track.style.transition = prefersReducedMotion() ? "none" : `transform 240ms ${LIGHTBOX_EASE}`;
+    track.style.transform = "translate3d(0, 0, 0)";
+    return;
+  }
+
+  let completed = false;
+  let onEnd = null;
+  let fallbackTimer = null;
+
+  const completeSwap = () => {
+    if (completed) return;
+    completed = true;
+    if (onEnd) track.removeEventListener("transitionend", onEnd);
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+    lightboxState.pendingSlideFinish = null;
+
+    track.style.transition = "none";
+    track.style.transform = "translate3d(0, 0, 0)";
+    rotateSlides(delta);
+    lightboxState.index = nextIndex;
+    lightboxState.zoom = { scale: 1, panX: 0, panY: 0 };
+    resetSlideInner(getSlotSlide("prev"));
+    resetSlideInner(getSlotSlide("current"));
+    resetSlideInner(getSlotSlide("next"));
+
+    if (delta > 0) {
+      populateSlot("next", nextIndex + 1);
+    } else {
+      populateSlot("prev", nextIndex - 1);
+    }
+    syncLightboxMetaAndOriginal();
+  };
+
+  if (prefersReducedMotion()) {
+    completeSwap();
+    return;
+  }
+
+  const distance = stage.clientWidth + SLIDE_GAP;
+  onEnd = (event) => {
+    if (event.target !== track || event.propertyName !== "transform") return;
+    completeSwap();
+  };
+  fallbackTimer = setTimeout(completeSwap, 320);
+  lightboxState.pendingSlideFinish = completeSwap;
+
+  track.addEventListener("transitionend", onEnd);
+  track.style.transition = `transform 280ms ${LIGHTBOX_EASE}`;
+  track.style.transform = `translate3d(${-delta * distance}px, 0, 0)`;
+}
+
+function stepLightbox(delta) {
+  animateSlideBy(delta);
+}
+
+function bindLightboxGestures(stage) {
+  let mode = "idle";
+  let startX = 0;
+  let startY = 0;
+  let lastX = 0;
+  let lastY = 0;
+  let lastTime = 0;
+  let vx = 0;
+  let vy = 0;
+  let moved = false;
+
+  let panStartX = 0;
+  let panStartY = 0;
+
+  let pinchStartDist = 0;
+  let pinchStartScale = 1;
+  let pinchStartPanX = 0;
+  let pinchStartPanY = 0;
+  let pinchMidX = 0;
+  let pinchMidY = 0;
+
+  let lastTap = { time: 0, x: 0, y: 0 };
+
+  const getTouchDistance = (t1, t2) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+  const getTouchMidpoint = (t1, t2) => ({
+    x: (t1.clientX + t2.clientX) / 2,
+    y: (t1.clientY + t2.clientY) / 2,
+  });
+
+  const resetTemporaryDragVisuals = () => {
+    const track = $("#lightbox-track");
+    const backdrop = $("#lightbox-backdrop");
+    if (track) {
+      track.style.transition = "";
+      track.style.transform = "translate3d(0, 0, 0)";
+    }
+    if (backdrop) {
+      backdrop.style.transition = "";
+      backdrop.style.opacity = "1";
+    }
+    setLightboxChromeOpacity("");
+  };
+
+  stage.addEventListener(
+    "touchstart",
+    (event) => {
+      if (!lightboxState.open || lightboxState.closing) return;
+      if (event.target.closest("button")) return;
+
+      finishPendingOpenTransition();
+      finishPendingSlideTransition();
+
+      if (event.touches.length === 2) {
+        if (mode === "swipe" || mode === "dismiss") {
+          resetTemporaryDragVisuals();
+          applyZoomTransform(lightboxState.zoom.scale, lightboxState.zoom.panX, lightboxState.zoom.panY, "");
+        }
+        mode = "pinch";
+        moved = true;
+        const [t1, t2] = event.touches;
+        pinchStartDist = Math.max(1, getTouchDistance(t1, t2));
+        const mid = getTouchMidpoint(t1, t2);
+        pinchMidX = mid.x;
+        pinchMidY = mid.y;
+        pinchStartScale = lightboxState.zoom.scale;
+        pinchStartPanX = lightboxState.zoom.panX;
+        pinchStartPanY = lightboxState.zoom.panY;
+        return;
+      }
+
+      if (event.touches.length === 1) {
+        const t = event.touches[0];
+        startX = lastX = t.clientX;
+        startY = lastY = t.clientY;
+        lastTime = performance.now();
+        vx = 0;
+        vy = 0;
+        moved = false;
+
+        if (isLightboxZoomed()) {
+          mode = "pan";
+          panStartX = lightboxState.zoom.panX;
+          panStartY = lightboxState.zoom.panY;
+        } else if (isViewportZoomed()) {
+          mode = "ignore";
+        } else {
+          mode = "pending";
+        }
+      }
+    },
+    { passive: true }
+  );
+
+  stage.addEventListener(
+    "touchmove",
+    (event) => {
+      if (!lightboxState.open || lightboxState.closing) return;
+
+      if (mode === "pinch" && event.touches.length === 2) {
+        event.preventDefault();
+        const [t1, t2] = event.touches;
+        const dist = getTouchDistance(t1, t2);
+        const mid = getTouchMidpoint(t1, t2);
+        const nextScale = clamp(pinchStartScale * (dist / pinchStartDist), 0.85, 4);
+        const stageRect = stage.getBoundingClientRect();
+        const cx = stageRect.left + stageRect.width / 2;
+        const cy = stageRect.top + stageRect.height / 2;
+        const ratio = nextScale / pinchStartScale;
+        const nextPanX = mid.x - cx - (pinchMidX - cx - pinchStartPanX) * ratio;
+        const nextPanY = mid.y - cy - (pinchMidY - cy - pinchStartPanY) * ratio;
+        applyZoomTransform(nextScale, nextPanX, nextPanY, "none");
+        return;
+      }
+
+      if (event.touches.length !== 1 || mode === "idle" || mode === "ignore") return;
+
+      const t = event.touches[0];
+      const now = performance.now();
+      const dt = Math.max(1, now - lastTime);
+      vx = (t.clientX - lastX) / dt;
+      vy = (t.clientY - lastY) / dt;
+      lastX = t.clientX;
+      lastY = t.clientY;
+      lastTime = now;
+
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+
+      if (mode === "pending") {
+        if (Math.hypot(dx, dy) < 8) return;
+        moved = true;
+        if (isLightboxZoomed() || isViewportZoomed()) {
+          mode = "ignore";
+          return;
+        }
+        if (Math.abs(dx) >= Math.abs(dy)) {
+          mode = "swipe";
+        } else if (dy > 0) {
+          mode = "dismiss";
+        } else {
+          mode = "ignore";
+          return;
+        }
+      }
+
+      if (mode === "swipe") {
+        event.preventDefault();
+        const track = $("#lightbox-track");
+        if (!track) return;
+        const atStart = lightboxState.index <= 0 && dx > 0;
+        const atEnd = lightboxState.index >= activeLightboxItems.length - 1 && dx < 0;
+        const offsetX = atStart || atEnd ? dx * 0.28 : dx;
+        track.style.transition = "none";
+        track.style.transform = `translate3d(${offsetX}px, 0, 0)`;
+        return;
+      }
+
+      if (mode === "dismiss") {
+        event.preventDefault();
+        const inner = getCurrentInner();
+        const backdrop = $("#lightbox-backdrop");
+        const pullY = dy < 0 ? dy * 0.2 : dy;
+        const progress = clamp(Math.max(0, pullY) / 340, 0, 1);
+        const dragScale = Math.max(0.56, 1 - progress * 0.4);
+        const backdropOpacity = Math.max(0.06, 1 - progress * 0.94);
+        const chromeOpacity = Math.max(0, 1 - progress * 3.5);
+
+        if (inner) {
+          inner.style.transition = "none";
+          inner.style.transform = `translate3d(${dx}px, ${pullY}px, 0) scale(${dragScale})`;
+        }
+        if (backdrop) {
+          backdrop.style.transition = "none";
+          backdrop.style.opacity = String(backdropOpacity);
+        }
+        setLightboxChromeOpacity(chromeOpacity, "none");
+        return;
+      }
+
+      if (mode === "pan") {
+        if (Math.hypot(dx, dy) >= 6) moved = true;
+        event.preventDefault();
+        const { maxX, maxY } = getZoomPanBounds(lightboxState.zoom.scale);
+        const nextPanX = clamp(panStartX + dx, -maxX, maxX);
+        const nextPanY = clamp(panStartY + dy, -maxY, maxY);
+        applyZoomTransform(lightboxState.zoom.scale, nextPanX, nextPanY, "none");
+      }
+    },
+    { passive: false }
+  );
+
+  const handleTouchFinish = (event) => {
+    if (!lightboxState.open || lightboxState.closing) return;
+
+    if (mode === "pinch" && event.touches.length === 1) {
+      if (lightboxState.zoom.scale > 1.05) {
+        const t = event.touches[0];
+        mode = "pan";
+        startX = lastX = t.clientX;
+        startY = lastY = t.clientY;
+        panStartX = lightboxState.zoom.panX;
+        panStartY = lightboxState.zoom.panY;
+      } else {
+        mode = "ignore";
+        applyZoomTransform(1, 0, 0, `transform 240ms ${LIGHTBOX_EASE}`);
+      }
+      return;
+    }
+
+    if (event.touches.length > 0) return;
+
+    if (mode === "pinch") {
+      if (lightboxState.zoom.scale <= 1.05) {
+        applyZoomTransform(1, 0, 0, `transform 240ms ${LIGHTBOX_EASE}`);
+      } else {
+        const { maxX, maxY } = getZoomPanBounds(lightboxState.zoom.scale);
+        const clampedX = clamp(lightboxState.zoom.panX, -maxX, maxX);
+        const clampedY = clamp(lightboxState.zoom.panY, -maxY, maxY);
+        applyZoomTransform(lightboxState.zoom.scale, clampedX, clampedY, `transform 220ms ${LIGHTBOX_EASE}`);
+      }
+    } else if (mode === "swipe") {
+      const dx = lastX - startX;
+      const stageW = stage.clientWidth || window.innerWidth;
+      const passesThreshold = Math.abs(dx) > stageW * 0.22 || (Math.abs(dx) > 36 && Math.abs(vx) > 0.32);
+      if (passesThreshold && dx < 0 && lightboxState.index < activeLightboxItems.length - 1) {
+        animateSlideBy(1);
+      } else if (passesThreshold && dx > 0 && lightboxState.index > 0) {
+        animateSlideBy(-1);
+      } else {
+        const track = $("#lightbox-track");
+        if (track) {
+          track.style.transition = `transform 240ms ${LIGHTBOX_EASE}`;
+          track.style.transform = "translate3d(0, 0, 0)";
+        }
+      }
+    } else if (mode === "dismiss") {
+      const dy = lastY - startY;
+      const shouldDismiss = dy > 105 || (dy > 42 && vy > 0.42);
+      if (shouldDismiss) {
+        mode = "idle";
+        closeLightbox();
+        return;
+      }
+      const inner = getCurrentInner();
+      const backdrop = $("#lightbox-backdrop");
+      if (inner) {
+        inner.style.transition = `transform 260ms ${LIGHTBOX_EASE}`;
+        inner.style.transform = "";
+      }
+      if (backdrop) {
+        backdrop.style.transition = `opacity 260ms ${LIGHTBOX_EASE}`;
+        backdrop.style.opacity = "1";
+      }
+      setLightboxChromeOpacity("", "opacity 220ms ease");
+    } else if ((mode === "pending" || mode === "pan") && !moved && event.type === "touchend" && event.target.closest(".lightbox-image")) {
+      const now = performance.now();
+      const isDoubleTap =
+        now - lastTap.time < 280 && Math.hypot(startX - lastTap.x, startY - lastTap.y) < 30;
+      if (isDoubleTap) {
+        lastTap = { time: 0, x: 0, y: 0 };
+        if (isLightboxZoomed()) {
+          applyZoomTransform(1, 0, 0, `transform 260ms ${LIGHTBOX_EASE}`);
+        } else {
+          const targetScale = 2.5;
+          const stageRect = stage.getBoundingClientRect();
+          const cx = stageRect.left + stageRect.width / 2;
+          const cy = stageRect.top + stageRect.height / 2;
+          const { maxX, maxY } = getZoomPanBounds(targetScale);
+          const targetPanX = clamp((cx - startX) * (targetScale - 1), -maxX, maxX);
+          const targetPanY = clamp((cy - startY) * (targetScale - 1), -maxY, maxY);
+          applyZoomTransform(targetScale, targetPanX, targetPanY, `transform 260ms ${LIGHTBOX_EASE}`);
+        }
+      } else {
+        lastTap = { time: now, x: startX, y: startY };
+      }
+    }
+
+    mode = "idle";
+  };
+
+  stage.addEventListener("touchend", handleTouchFinish, { passive: true });
+  stage.addEventListener("touchcancel", handleTouchFinish, { passive: true });
+}
+
 function ensureLightboxDom() {
   let root = $("#photo-lightbox");
   if (root) return root;
@@ -716,7 +1451,8 @@ function ensureLightboxDom() {
   root.setAttribute("aria-hidden", "true");
   root.hidden = true;
   root.innerHTML = `
-    <div class="lightbox-topbar">
+    <div class="lightbox-backdrop" id="lightbox-backdrop" aria-hidden="true"></div>
+    <div class="lightbox-topbar" id="lightbox-topbar">
       <div class="lightbox-meta-group">
         <span class="lightbox-counter" id="lightbox-counter"></span>
         <span class="lightbox-status" id="lightbox-status"></span>
@@ -724,169 +1460,300 @@ function ensureLightboxDom() {
       <button class="lightbox-icon-btn" id="lightbox-close" type="button" aria-label="关闭预览">×</button>
     </div>
     <div class="lightbox-stage" id="lightbox-stage">
+      <div class="lightbox-track" id="lightbox-track">
+        <div class="lightbox-slide" data-slot="prev">
+          <div class="lightbox-slide-inner"><img class="lightbox-image" alt="" decoding="async" draggable="false" /></div>
+        </div>
+        <div class="lightbox-slide" data-slot="current">
+          <div class="lightbox-slide-inner"><img class="lightbox-image" alt="" decoding="async" draggable="false" /></div>
+        </div>
+        <div class="lightbox-slide" data-slot="next">
+          <div class="lightbox-slide-inner"><img class="lightbox-image" alt="" decoding="async" draggable="false" /></div>
+        </div>
+      </div>
       <button class="lightbox-nav lightbox-prev" id="lightbox-prev" type="button" aria-label="上一张">‹</button>
-      <img class="lightbox-image" id="lightbox-image" src="" alt="" decoding="async" />
       <button class="lightbox-nav lightbox-next" id="lightbox-next" type="button" aria-label="下一张">›</button>
     </div>
-    <div class="lightbox-bottombar">
+    <div class="lightbox-bottombar" id="lightbox-bottombar">
       <div class="lightbox-caption">
         <strong id="lightbox-title"></strong>
         <span id="lightbox-specs"></span>
-      </div>
-      <div class="lightbox-actions">
-        <a class="lightbox-action" id="lightbox-open-orig" href="#" target="_blank" rel="noopener"></a>
-        <a class="lightbox-action lightbox-action-primary" id="lightbox-download-orig" href="#" download></a>
       </div>
     </div>
   `;
   document.body.appendChild(root);
 
-  $("#lightbox-close").addEventListener("click", closeLightbox);
+  $("#lightbox-close").addEventListener("click", () => closeLightbox());
   $("#lightbox-prev").addEventListener("click", () => stepLightbox(-1));
   $("#lightbox-next").addEventListener("click", () => stepLightbox(1));
 
   root.addEventListener("click", (event) => {
-    if (event.target === root || event.target === $("#lightbox-stage")) {
+    if (lightboxState.closing) return;
+    const isEmptyCanvas =
+      event.target === root ||
+      event.target === $("#lightbox-backdrop") ||
+      event.target === $("#lightbox-stage") ||
+      event.target.classList.contains("lightbox-slide") ||
+      event.target.classList.contains("lightbox-slide-inner");
+    if (isEmptyCanvas) {
       closeLightbox();
     }
   });
 
-  let touchStartX = null;
-  let touchStartY = null;
-  const stage = $("#lightbox-stage");
-  stage.addEventListener("touchstart", (event) => {
-    if (event.touches.length !== 1) {
-      touchStartX = null;
-      return;
-    }
-    touchStartX = event.touches[0].clientX;
-    touchStartY = event.touches[0].clientY;
-  }, { passive: true });
-
-  stage.addEventListener("touchend", (event) => {
-    if (touchStartX === null || event.changedTouches.length !== 1) return;
-    const dx = event.changedTouches[0].clientX - touchStartX;
-    const dy = event.changedTouches[0].clientY - touchStartY;
-    touchStartX = null;
-    touchStartY = null;
-    if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-      stepLightbox(dx < 0 ? 1 : -1);
-    }
-  }, { passive: true });
+  bindLightboxGestures($("#lightbox-stage"));
+  window.addEventListener("resize", updateLightboxArrowsLayout);
+  window.addEventListener("orientationchange", updateLightboxArrowsLayout);
 
   return root;
 }
 
-function updateLightboxSlide() {
-  const item = activeLightboxItems[lightboxState.index];
-  if (!item) return;
-
-  const info = getImageInfo(item.orig);
-  const total = activeLightboxItems.length;
-  const currentNum = String(lightboxState.index + 1).padStart(2, "0");
-  const totalNum = String(total).padStart(2, "0");
-  const token = ++lightboxState.token;
-
-  const imgEl = $("#lightbox-image");
-  const statusEl = $("#lightbox-status");
-  const counterEl = $("#lightbox-counter");
-  const titleEl = $("#lightbox-title");
-  const specsEl = $("#lightbox-specs");
-  const openOrigEl = $("#lightbox-open-orig");
-  const downloadOrigEl = $("#lightbox-download-orig");
-  const prevBtn = $("#lightbox-prev");
-  const nextBtn = $("#lightbox-next");
-  const closeBtn = $("#lightbox-close");
-
-  counterEl.textContent = `${currentNum} / ${totalNum}`;
-  titleEl.textContent = item.title;
-
-  const specParts = [];
-  if (info.origW && info.origH) specParts.push(`${info.origW} × ${info.origH}`);
-  if (info.origBytes) specParts.push(formatFileSize(info.origBytes));
-  specsEl.textContent = specParts.join(" · ");
-
-  openOrigEl.href = info.orig;
-  openOrigEl.textContent = language === "zh" ? "新标签页看原图" : "Open original";
-  downloadOrigEl.href = info.orig;
-  downloadOrigEl.setAttribute("download", getFileName(info.orig));
-  downloadOrigEl.textContent = language === "zh" ? "下载原图" : "Download original";
-
-  closeBtn.setAttribute("aria-label", language === "zh" ? "关闭预览" : "Close preview");
-  prevBtn.setAttribute("aria-label", language === "zh" ? "上一张" : "Previous photo");
-  nextBtn.setAttribute("aria-label", language === "zh" ? "下一张" : "Next photo");
-  prevBtn.hidden = total <= 1;
-  nextBtn.hidden = total <= 1;
-
-  imgEl.alt = item.title;
-  imgEl.src = info.display;
-  imgEl.dataset.readyOriginal = "false";
-
-  if (info.orig === info.display) {
-    imgEl.dataset.readyOriginal = "true";
-    statusEl.dataset.state = "ready";
-    statusEl.textContent = language === "zh" ? "原图已就绪 · 长按/右键可保存" : "Original ready · Long-press or right-click to save";
-    return;
-  }
-
-  statusEl.dataset.state = "loading";
-  statusEl.textContent = language === "zh"
-    ? `正在加载原图${info.origBytes ? ` (${formatFileSize(info.origBytes)})` : ""}…`
-    : `Loading original${info.origBytes ? ` (${formatFileSize(info.origBytes)})` : ""}…`;
-
-  const preloader = new Image();
-  preloader.decoding = "async";
-  preloader.onload = () => {
-    if (!lightboxState.open || lightboxState.token !== token) return;
-    imgEl.src = info.orig;
-    imgEl.dataset.readyOriginal = "true";
-    statusEl.dataset.state = "ready";
-    statusEl.textContent = language === "zh"
-      ? "原图已就绪 · 长按或右键可保存原图"
-      : "Original loaded · Long-press or right-click to save";
-  };
-  preloader.onerror = () => {
-    if (!lightboxState.open || lightboxState.token !== token) return;
-    statusEl.dataset.state = "error";
-    statusEl.textContent = language === "zh" ? "原图加载失败，可点右下角重试" : "Failed to load original; use the button below";
-  };
-  preloader.src = info.orig;
-}
-
-function openLightbox(index) {
-  if (!activeLightboxItems.length) return;
-  const root = ensureLightboxDom();
-  lightboxState.lastFocused = document.activeElement;
-  lightboxState.open = true;
-  lightboxState.index = (index + activeLightboxItems.length) % activeLightboxItems.length;
-
-  root.hidden = false;
-  root.setAttribute("aria-hidden", "false");
-  document.documentElement.classList.add("lightbox-open");
-  updateLightboxSlide();
-  $("#lightbox-close").focus({ preventScroll: true });
-}
-
-function closeLightbox() {
-  if (!lightboxState.open) return;
+function finalizeLightboxClose() {
   const root = $("#photo-lightbox");
+  const backdrop = $("#lightbox-backdrop");
+  const track = $("#lightbox-track");
+
+  cancelOriginalFetch();
+  finishPendingOpenTransition();
+  finishPendingSlideTransition();
+  document.querySelectorAll(".lightbox-hero-clone").forEach((el) => el.remove());
   lightboxState.open = false;
+  lightboxState.closing = false;
   lightboxState.token += 1;
+  lightboxState.zoom = { scale: 1, panX: 0, panY: 0 };
+
+  if (track) {
+    track.style.transition = "";
+    track.style.transform = "";
+  }
+  if (backdrop) {
+    backdrop.style.transition = "";
+    backdrop.style.opacity = "";
+  }
+  setLightboxChromeOpacity("");
+  ["prev", "current", "next"].forEach((slot) => {
+    const slide = getSlotSlide(slot);
+    if (!slide) return;
+    resetSlideInner(slide);
+    const img = slide.querySelector(".lightbox-image");
+    if (img) img.style.visibility = "";
+  });
+
   if (root) {
     root.hidden = true;
     root.setAttribute("aria-hidden", "true");
   }
   document.documentElement.classList.remove("lightbox-open");
+  document.documentElement.style.removeProperty("--scrollbar-comp");
+
   if (lightboxState.lastFocused && typeof lightboxState.lastFocused.focus === "function") {
     lightboxState.lastFocused.focus({ preventScroll: true });
   }
   lightboxState.lastFocused = null;
 }
 
-function stepLightbox(delta) {
-  if (!lightboxState.open || activeLightboxItems.length <= 1) return;
-  lightboxState.index = (lightboxState.index + delta + activeLightboxItems.length) % activeLightboxItems.length;
-  updateLightboxSlide();
+function openLightbox(index) {
+  if (!activeLightboxItems.length || lightboxState.closing) return;
+  const root = ensureLightboxDom();
+  const safeIndex = clamp(index, 0, activeLightboxItems.length - 1);
+  const sourceImg = getThumbnailImgForIndex(safeIndex);
+  const sourceRect = sourceImg ? sourceImg.getBoundingClientRect() : null;
+
+  const scrollbarW = window.innerWidth - document.documentElement.clientWidth;
+  if (scrollbarW > 0) {
+    document.documentElement.style.setProperty("--scrollbar-comp", `${scrollbarW}px`);
+  }
+
+  lightboxState.lastFocused = document.activeElement;
+  lightboxState.open = true;
+  lightboxState.closing = false;
+  lightboxState.index = safeIndex;
+  lightboxState.zoom = { scale: 1, panX: 0, panY: 0 };
+
+  const track = $("#lightbox-track");
+  const backdrop = $("#lightbox-backdrop");
+  if (track) {
+    track.style.transition = "none";
+    track.style.transform = "translate3d(0, 0, 0)";
+  }
+
+  populateSlot("prev", safeIndex - 1);
+  populateSlot("current", safeIndex);
+  populateSlot("next", safeIndex + 1);
+
+  root.hidden = false;
+  root.setAttribute("aria-hidden", "false");
+  document.documentElement.classList.add("lightbox-open");
+
+  syncLightboxMetaAndOriginal();
+
+  const activeImg = getCurrentImage();
+  const toRect = activeImg ? activeImg.getBoundingClientRect() : null;
+  const canHeroOpen =
+    !prefersReducedMotion() &&
+    sourceImg &&
+    isRectInViewport(sourceRect) &&
+    toRect &&
+    toRect.width > 0 &&
+    toRect.height > 0;
+
+  if (canHeroOpen) {
+    const clone = document.createElement("img");
+    clone.className = "lightbox-hero-clone";
+    clone.src = activeImg.currentSrc || activeImg.src || sourceImg.currentSrc || sourceImg.src;
+    clone.alt = "";
+    clone.style.left = `${sourceRect.left}px`;
+    clone.style.top = `${sourceRect.top}px`;
+    clone.style.width = `${sourceRect.width}px`;
+    clone.style.height = `${sourceRect.height}px`;
+    const sourceRadius = parseFloat(getComputedStyle(sourceImg).borderRadius) || 0;
+    clone.style.borderRadius = `${sourceRadius}px`;
+    document.body.appendChild(clone);
+
+    activeImg.style.visibility = "hidden";
+    backdrop.style.transition = "none";
+    backdrop.style.opacity = "0";
+    setLightboxChromeOpacity(0, "none");
+
+    const dx = toRect.left - sourceRect.left;
+    const dy = toRect.top - sourceRect.top;
+    const sx = toRect.width / sourceRect.width;
+    const sy = toRect.height / sourceRect.height;
+    const targetRadius = parseFloat(getComputedStyle(activeImg).borderRadius) || 6;
+
+    let finished = false;
+    let openTimer = null;
+    const cleanupOpen = (event) => {
+      if (event && event.type === "transitionend" && event.propertyName !== "transform") return;
+      if (finished) return;
+      finished = true;
+      lightboxState.pendingOpenFinish = null;
+      clone.removeEventListener("transitionend", cleanupOpen);
+      if (openTimer) clearTimeout(openTimer);
+      clone.remove();
+      if (activeImg) activeImg.style.visibility = "";
+      if (backdrop) {
+        backdrop.style.transition = "";
+        backdrop.style.opacity = "1";
+      }
+      setLightboxChromeOpacity("", "");
+    };
+    lightboxState.pendingOpenFinish = cleanupOpen;
+    openTimer = setTimeout(cleanupOpen, 320);
+    clone.addEventListener("transitionend", cleanupOpen);
+
+    requestAnimationFrame(() => {
+      clone.getBoundingClientRect();
+      clone.style.transition = `transform 260ms ${LIGHTBOX_EASE}, border-radius 260ms ${LIGHTBOX_EASE}`;
+      clone.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
+      clone.style.borderRadius = `${targetRadius / Math.max(0.1, sx)}px`;
+      backdrop.style.transition = `opacity 260ms ${LIGHTBOX_EASE}`;
+      backdrop.style.opacity = "1";
+      setLightboxChromeOpacity(1, `opacity 220ms ease 40ms`);
+    });
+  } else if (backdrop) {
+    backdrop.style.transition = "";
+    backdrop.style.opacity = "1";
+    setLightboxChromeOpacity("");
+  }
+
+  $("#lightbox-close").focus({ preventScroll: true });
+}
+
+function closeLightbox(options = {}) {
+  if (!lightboxState.open || lightboxState.closing) return;
+  if (options.immediate || prefersReducedMotion()) {
+    finalizeLightboxClose();
+    return;
+  }
+
+  finishPendingOpenTransition();
+  finishPendingSlideTransition();
+  cancelOriginalFetch();
+  lightboxState.closing = true;
+  lightboxState.token += 1;
+
+  const backdrop = $("#lightbox-backdrop");
+  const activeImg = getCurrentImage();
+  const inner = getCurrentInner();
+  const fromRect = activeImg ? activeImg.getBoundingClientRect() : null;
+  const targetImg = getThumbnailImgForIndex(lightboxState.index);
+  const targetRect = targetImg ? targetImg.getBoundingClientRect() : null;
+
+  const canHeroClose =
+    Boolean(fromRect && fromRect.width > 0 && fromRect.height > 0) &&
+    Boolean(targetImg && targetRect && isRectInViewport(targetRect));
+
+  setLightboxChromeOpacity(0, "opacity 140ms ease");
+
+  if (canHeroClose) {
+    const clone = document.createElement("img");
+    clone.className = "lightbox-hero-clone";
+    clone.src = activeImg.currentSrc || activeImg.src;
+    clone.alt = "";
+    clone.style.left = `${fromRect.left}px`;
+    clone.style.top = `${fromRect.top}px`;
+    clone.style.width = `${fromRect.width}px`;
+    clone.style.height = `${fromRect.height}px`;
+    const fromRadius = parseFloat(getComputedStyle(activeImg).borderRadius) || 6;
+    clone.style.borderRadius = `${fromRadius}px`;
+    document.body.appendChild(clone);
+
+    activeImg.style.visibility = "hidden";
+    targetImg.style.visibility = "hidden";
+
+    const dx = targetRect.left - fromRect.left;
+    const dy = targetRect.top - fromRect.top;
+    const sx = targetRect.width / fromRect.width;
+    const sy = targetRect.height / fromRect.height;
+    const targetRadius = parseFloat(getComputedStyle(targetImg).borderRadius) || 0;
+
+    let done = false;
+    let closeTimer = null;
+    const cleanupClose = (event) => {
+      if (event && event.type === "transitionend" && event.propertyName !== "transform") return;
+      if (done) return;
+      done = true;
+      clone.removeEventListener("transitionend", cleanupClose);
+      if (closeTimer) clearTimeout(closeTimer);
+      targetImg.style.visibility = "";
+      clone.remove();
+      finalizeLightboxClose();
+    };
+    closeTimer = setTimeout(cleanupClose, 340);
+    clone.addEventListener("transitionend", cleanupClose);
+
+    requestAnimationFrame(() => {
+      clone.getBoundingClientRect();
+      clone.style.transition = `transform 290ms ${LIGHTBOX_EASE}, border-radius 290ms ${LIGHTBOX_EASE}`;
+      clone.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
+      clone.style.borderRadius = `${targetRadius / Math.max(0.1, Math.min(sx, sy))}px`;
+      if (backdrop) {
+        backdrop.style.transition = `opacity 290ms ${LIGHTBOX_EASE}`;
+        backdrop.style.opacity = "0";
+      }
+    });
+    return;
+  }
+
+  let done = false;
+  const finishFallback = () => {
+    if (done) return;
+    done = true;
+    clearTimeout(fallbackTimer);
+    finalizeLightboxClose();
+  };
+  const fallbackTimer = setTimeout(finishFallback, 260);
+
+  if (backdrop) {
+    backdrop.style.transition = `opacity 240ms ${LIGHTBOX_EASE}`;
+    backdrop.style.opacity = "0";
+  }
+  if (inner) {
+    const currentTransform = inner.style.transform && inner.style.transform !== "none" ? `${inner.style.transform} ` : "";
+    inner.style.transition = `transform 240ms ${LIGHTBOX_EASE}, opacity 220ms ease`;
+    inner.style.transform = `${currentTransform}scale(0.86)`;
+    inner.style.opacity = "0";
+  }
 }
 
 function getRoute() {
@@ -896,7 +1763,7 @@ function getRoute() {
 }
 
 function render() {
-  closeLightbox();
+  closeLightbox({ immediate: true });
   const route = getRoute();
   const main = $("#main-content");
   const templates = {
