@@ -760,7 +760,6 @@ html.lightbox-open body {
   position: relative;
   width: 100%;
   height: 100%;
-  will-change: transform;
 }
 
 .lightbox-slide {
@@ -771,6 +770,7 @@ html.lightbox-open body {
   justify-content: center;
   padding: 0.25rem 0.5rem;
   box-sizing: border-box;
+  overflow: hidden;
 }
 
 .photo-lightbox.has-arrows .lightbox-slide {
@@ -802,10 +802,10 @@ html.lightbox-open body {
   height: 100%;
   min-width: 0;
   min-height: 0;
-  will-change: transform;
 }
 
 .lightbox-image {
+  flex-shrink: 0;
   max-width: 100%;
   max-height: 100%;
   min-width: 0;

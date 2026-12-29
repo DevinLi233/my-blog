@@ -543,7 +543,8 @@ let lightboxState = {
   statusFadeTimer: null,
   pendingSlideFinish: null,
   pendingOpenFinish: null,
-  zoom: { scale: 1, panX: 0, panY: 0 },
+  zoomCommitTimer: null,
+  zoom: { scale: 1, committedScale: 1, baseW: 0, baseH: 0, panX: 0, panY: 0 },
 };
 
 function clamp(value, min, max) {
@@ -787,17 +788,89 @@ function setLightboxChromeOpacity(opacity, transition = "") {
   }
 }
 
-function applyZoomTransform(scale, panX, panY, transition = "") {
+function clearZoomCommitTimer() {
+  if (lightboxState.zoomCommitTimer) {
+    clearTimeout(lightboxState.zoomCommitTimer);
+    lightboxState.zoomCommitTimer = null;
+  }
+}
+
+function ensureZoomBaseSize() {
+  const img = getCurrentImage();
+  if (!img) return;
+  if (lightboxState.zoom.committedScale === 1) {
+    const w = img.offsetWidth;
+    const h = img.offsetHeight;
+    if (w > 0 && h > 0) {
+      lightboxState.zoom.baseW = w;
+      lightboxState.zoom.baseH = h;
+    }
+  }
+}
+
+function resetImageLayoutSize(img) {
+  if (!img) return;
+  img.style.width = "";
+  img.style.height = "";
+  img.style.maxWidth = "";
+  img.style.maxHeight = "";
+}
+
+function commitZoomResolution() {
+  clearZoomCommitTimer();
+  const img = getCurrentImage();
+  const inner = getCurrentInner();
+  if (!img || !inner) return;
+
+  const { scale, panX, panY, baseW, baseH } = lightboxState.zoom;
+  if (scale <= 1.02) {
+    lightboxState.zoom.scale = 1;
+    lightboxState.zoom.committedScale = 1;
+    lightboxState.zoom.panX = 0;
+    lightboxState.zoom.panY = 0;
+    resetImageLayoutSize(img);
+    inner.style.transition = "none";
+    inner.style.transform = "";
+    return;
+  }
+
+  if (baseW <= 0 || baseH <= 0) return;
+
+  lightboxState.zoom.committedScale = scale;
+  img.style.maxWidth = "none";
+  img.style.maxHeight = "none";
+  img.style.width = `${Math.round(baseW * scale)}px`;
+  img.style.height = `${Math.round(baseH * scale)}px`;
+  inner.style.transition = "none";
+  inner.style.transform = `translate3d(${panX}px, ${panY}px, 0)`;
+}
+
+function applyZoomTransform(scale, panX, panY, transition = "", scheduleCommit = false) {
+  clearZoomCommitTimer();
+  ensureZoomBaseSize();
   const inner = getCurrentInner();
   lightboxState.zoom.scale = scale;
   lightboxState.zoom.panX = panX;
   lightboxState.zoom.panY = panY;
   if (!inner) return;
+
+  const relScale = scale / Math.max(0.01, lightboxState.zoom.committedScale);
   inner.style.transition = transition;
-  if (scale === 1 && panX === 0 && panY === 0) {
+  if (Math.abs(relScale - 1) < 0.0005 && panX === 0 && panY === 0) {
     inner.style.transform = "";
+  } else if (Math.abs(relScale - 1) < 0.0005) {
+    inner.style.transform = `translate3d(${panX}px, ${panY}px, 0)`;
   } else {
-    inner.style.transform = `translate3d(${panX}px, ${panY}px, 0) scale(${scale})`;
+    inner.style.transform = `translate3d(${panX}px, ${panY}px, 0) scale(${relScale})`;
+  }
+
+  if (scheduleCommit) {
+    const delay = transition && transition !== "none" ? 275 : 0;
+    if (delay === 0) {
+      commitZoomResolution();
+    } else {
+      lightboxState.zoomCommitTimer = setTimeout(commitZoomResolution, delay);
+    }
   }
 }
 
@@ -805,9 +878,10 @@ function getZoomPanBounds(scale) {
   const stage = $("#lightbox-stage");
   const img = getCurrentImage();
   if (!stage || !img || scale <= 1) return { maxX: 0, maxY: 0 };
+  ensureZoomBaseSize();
   const stageRect = stage.getBoundingClientRect();
-  const baseW = img.offsetWidth || img.getBoundingClientRect().width / Math.max(1, lightboxState.zoom.scale);
-  const baseH = img.offsetHeight || img.getBoundingClientRect().height / Math.max(1, lightboxState.zoom.scale);
+  const baseW = lightboxState.zoom.baseW || img.offsetWidth / Math.max(1, lightboxState.zoom.committedScale);
+  const baseH = lightboxState.zoom.baseH || img.offsetHeight / Math.max(1, lightboxState.zoom.committedScale);
   return {
     maxX: Math.max(0, (baseW * scale - stageRect.width) / 2),
     maxY: Math.max(0, (baseH * scale - stageRect.height) / 2),
@@ -822,6 +896,8 @@ function resetSlideInner(slideEl) {
     inner.style.transform = "";
     inner.style.opacity = "";
   }
+  const img = slideEl.querySelector(".lightbox-image");
+  resetImageLayoutSize(img);
 }
 
 function populateSlot(slot, itemIndex) {
@@ -842,13 +918,16 @@ function populateSlot(slot, itemIndex) {
 
   const item = activeLightboxItems[itemIndex];
   const info = getImageInfo(item.orig);
-  const targetSrc = loadedOriginals.has(info.orig) ? info.orig : info.display;
+  const useOrig = loadedOriginals.has(info.orig);
+  const targetSrc = useOrig ? info.orig : info.display;
 
   slideEl.classList.remove("is-empty");
   imgEl.alt = item.title;
-  if (info.w && info.h) {
-    imgEl.width = info.w;
-    imgEl.height = info.h;
+  const attrW = useOrig ? info.origW || info.w : info.w;
+  const attrH = useOrig ? info.origH || info.h : info.h;
+  if (attrW && attrH) {
+    imgEl.width = attrW;
+    imgEl.height = attrH;
   } else {
     imgEl.removeAttribute("width");
     imgEl.removeAttribute("height");
@@ -944,6 +1023,10 @@ function loadCurrentOriginal(info, imgEl, token) {
     const finishCommit = () => {
       if (!lightboxState.open || lightboxState.closing || lightboxState.token !== token) return;
       loadedOriginals.add(info.orig);
+      if (info.origW && info.origH) {
+        imgEl.width = info.origW;
+        imgEl.height = info.origH;
+      }
       imgEl.src = info.orig;
       imgEl.dataset.currentSrc = info.orig;
       showReadyStatusBadge();
@@ -980,7 +1063,7 @@ function loadCurrentOriginal(info, imgEl, token) {
   lightboxState.abortController = controller;
   statusEl.textContent = info.origBytes ? formatProgressText(info.origBytes, 0) : fallbackLoadingText();
 
-  fetch(info.orig, { signal: controller.signal, cache: "force-cache" })
+  fetch(info.orig, { signal: controller.signal })
     .then((response) => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       if (!response.body || typeof response.body.getReader !== "function") {
@@ -1120,7 +1203,8 @@ function animateSlideBy(delta) {
     track.style.transform = "translate3d(0, 0, 0)";
     rotateSlides(delta);
     lightboxState.index = nextIndex;
-    lightboxState.zoom = { scale: 1, panX: 0, panY: 0 };
+    clearZoomCommitTimer();
+    lightboxState.zoom = { scale: 1, committedScale: 1, baseW: 0, baseH: 0, panX: 0, panY: 0 };
     resetSlideInner(getSlotSlide("prev"));
     resetSlideInner(getSlotSlide("current"));
     resetSlideInner(getSlotSlide("next"));
@@ -1258,7 +1342,7 @@ function bindLightboxGestures(stage) {
         const [t1, t2] = event.touches;
         const dist = getTouchDistance(t1, t2);
         const mid = getTouchMidpoint(t1, t2);
-        const nextScale = clamp(pinchStartScale * (dist / pinchStartDist), 0.85, 4);
+        const nextScale = clamp(pinchStartScale * (dist / pinchStartDist), 0.85, 5);
         const stageRect = stage.getBoundingClientRect();
         const cx = stageRect.left + stageRect.width / 2;
         const cy = stageRect.top + stageRect.height / 2;
@@ -1351,6 +1435,7 @@ function bindLightboxGestures(stage) {
 
     if (mode === "pinch" && event.touches.length === 1) {
       if (lightboxState.zoom.scale > 1.05) {
+        commitZoomResolution();
         const t = event.touches[0];
         mode = "pan";
         startX = lastX = t.clientX;
@@ -1359,7 +1444,7 @@ function bindLightboxGestures(stage) {
         panStartY = lightboxState.zoom.panY;
       } else {
         mode = "ignore";
-        applyZoomTransform(1, 0, 0, `transform 240ms ${LIGHTBOX_EASE}`);
+        applyZoomTransform(1, 0, 0, `transform 240ms ${LIGHTBOX_EASE}`, true);
       }
       return;
     }
@@ -1368,12 +1453,21 @@ function bindLightboxGestures(stage) {
 
     if (mode === "pinch") {
       if (lightboxState.zoom.scale <= 1.05) {
-        applyZoomTransform(1, 0, 0, `transform 240ms ${LIGHTBOX_EASE}`);
+        applyZoomTransform(1, 0, 0, `transform 240ms ${LIGHTBOX_EASE}`, true);
       } else {
         const { maxX, maxY } = getZoomPanBounds(lightboxState.zoom.scale);
         const clampedX = clamp(lightboxState.zoom.panX, -maxX, maxX);
         const clampedY = clamp(lightboxState.zoom.panY, -maxY, maxY);
-        applyZoomTransform(lightboxState.zoom.scale, clampedX, clampedY, `transform 220ms ${LIGHTBOX_EASE}`);
+        const needsPanClamp =
+          Math.abs(clampedX - lightboxState.zoom.panX) > 1 ||
+          Math.abs(clampedY - lightboxState.zoom.panY) > 1;
+        applyZoomTransform(
+          lightboxState.zoom.scale,
+          clampedX,
+          clampedY,
+          needsPanClamp ? `transform 220ms ${LIGHTBOX_EASE}` : "none",
+          true
+        );
       }
     } else if (mode === "swipe") {
       const dx = lastX - startX;
@@ -1416,7 +1510,7 @@ function bindLightboxGestures(stage) {
       if (isDoubleTap) {
         lastTap = { time: 0, x: 0, y: 0 };
         if (isLightboxZoomed()) {
-          applyZoomTransform(1, 0, 0, `transform 260ms ${LIGHTBOX_EASE}`);
+          applyZoomTransform(1, 0, 0, `transform 260ms ${LIGHTBOX_EASE}`, true);
         } else {
           const targetScale = 2.5;
           const stageRect = stage.getBoundingClientRect();
@@ -1425,7 +1519,7 @@ function bindLightboxGestures(stage) {
           const { maxX, maxY } = getZoomPanBounds(targetScale);
           const targetPanX = clamp((cx - startX) * (targetScale - 1), -maxX, maxX);
           const targetPanY = clamp((cy - startY) * (targetScale - 1), -maxY, maxY);
-          applyZoomTransform(targetScale, targetPanX, targetPanY, `transform 260ms ${LIGHTBOX_EASE}`);
+          applyZoomTransform(targetScale, targetPanX, targetPanY, `transform 260ms ${LIGHTBOX_EASE}`, true);
         }
       } else {
         lastTap = { time: now, x: startX, y: startY };
@@ -1501,8 +1595,20 @@ function ensureLightboxDom() {
   });
 
   bindLightboxGestures($("#lightbox-stage"));
-  window.addEventListener("resize", updateLightboxArrowsLayout);
-  window.addEventListener("orientationchange", updateLightboxArrowsLayout);
+  const handleViewportResize = () => {
+    if (!lightboxState.open) return;
+    if (isLightboxZoomed()) {
+      clearZoomCommitTimer();
+      lightboxState.zoom = { scale: 1, committedScale: 1, baseW: 0, baseH: 0, panX: 0, panY: 0 };
+      resetSlideInner(getCurrentSlide());
+    } else {
+      lightboxState.zoom.baseW = 0;
+      lightboxState.zoom.baseH = 0;
+    }
+    updateLightboxArrowsLayout();
+  };
+  window.addEventListener("resize", handleViewportResize);
+  window.addEventListener("orientationchange", handleViewportResize);
 
   return root;
 }
@@ -1513,13 +1619,14 @@ function finalizeLightboxClose() {
   const track = $("#lightbox-track");
 
   cancelOriginalFetch();
+  clearZoomCommitTimer();
   finishPendingOpenTransition();
   finishPendingSlideTransition();
   document.querySelectorAll(".lightbox-hero-clone").forEach((el) => el.remove());
   lightboxState.open = false;
   lightboxState.closing = false;
   lightboxState.token += 1;
-  lightboxState.zoom = { scale: 1, panX: 0, panY: 0 };
+  lightboxState.zoom = { scale: 1, committedScale: 1, baseW: 0, baseH: 0, panX: 0, panY: 0 };
 
   if (track) {
     track.style.transition = "";
@@ -1567,7 +1674,8 @@ function openLightbox(index) {
   lightboxState.open = true;
   lightboxState.closing = false;
   lightboxState.index = safeIndex;
-  lightboxState.zoom = { scale: 1, panX: 0, panY: 0 };
+  clearZoomCommitTimer();
+  lightboxState.zoom = { scale: 1, committedScale: 1, baseW: 0, baseH: 0, panX: 0, panY: 0 };
 
   const track = $("#lightbox-track");
   const backdrop = $("#lightbox-backdrop");
@@ -1668,6 +1776,7 @@ function closeLightbox(options = {}) {
 
   finishPendingOpenTransition();
   finishPendingSlideTransition();
+  clearZoomCommitTimer();
   cancelOriginalFetch();
   lightboxState.closing = true;
   lightboxState.token += 1;
